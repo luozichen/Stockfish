@@ -306,6 +306,9 @@ class SearchManager {
     Value                bestPreviousAverageScore;
     bool                 stopOnPonderhit;
 
+    // Average score change of the previous searches of the game, see search.cpp
+    double previousScoreChange = -1;
+
     const UpdateContext& updates;
 };
 

@@ -46,6 +46,7 @@
 #include "thread.h"
 #include "timeman.h"
 #include "tt.h"
+#include "tune.h"
 #include "types.h"
 #include "uci.h"
 #include "ucioption.h"
@@ -196,6 +197,18 @@ void Search::Worker::ensure_network_replicated() {
     (void) (network[numaAccessToken]);
 }
 
+// Change of the time by how much more the score of the best line moved between
+// iterations than in the previous searches of the same game. The aged average
+// of that movement is compared in doublings with its average over the previous
+// searches, so that it does not depend on how deep the searches are. In per
+// mille of the time per doubling, and the centipawns added to both sides of the
+// comparison: a weight of 0 means no change from master.
+int ScoreChangeWeight = 400;
+int ScoreChangeOffset = 20;
+
+TUNE(SetRange(0, 1000), ScoreChangeWeight);
+TUNE(SetRange(1, 100), ScoreChangeOffset);
+
 void Search::Worker::start_searching() {
 
     accumulatorStack.reset();
@@ -286,8 +299,13 @@ bool Search::Worker::iterative_deepening() {
     Value       lastBestMoveScore = -VALUE_INFINITE;
 
     Value  alpha, beta, bestValue;
-    double timeReduction = 1, totBestMoveChanges = 0;
+    double timeReduction = 1, totBestMoveChanges = 0, totScoreChanges = 0;
     int    delta, iterIdx                        = 0;
+
+    // Logarithm of the aged average score change, for the time management below
+    auto logScoreChange = [&]() {
+        return std::log2(std::min(totScoreChanges, 1000.0) + ScoreChangeOffset);
+    };
 
     // Allocate stack with extra size to allow access from (ss - 7) to (ss + 2):
     // (ss - 7) is needed for update_continuation_histories(ss - 1) which accesses (ss - 6),
@@ -584,6 +602,25 @@ bool Search::Worker::iterative_deepening() {
               / 100.0;
             fallingEval = std::clamp(fallingEval, 0.576, 1.728);
 
+            // How much the score of the best line moved since the last iteration, aged
+            // out like the best move changes below. Unlike the falling eval above, this
+            // also counts a score that keeps moving without falling.
+            if (rootDepth > 1 && !is_mate_or_mated(rootMoves[0].score)
+                && !is_mate_or_mated(mainThread->iterValue[(iterIdx + 3) & 3]))
+                totScoreChanges = totScoreChanges / 2
+                                + std::abs(int(rootMoves[0].score)
+                                           - int(mainThread->iterValue[(iterIdx + 3) & 3]));
+
+            // More time if the score moved more than in the previous searches of the game
+            double scoreChange = 1.0;
+
+            if (mainThread->previousScoreChange >= 0)
+                scoreChange =
+                  std::clamp(1.0
+                               + ScoreChangeWeight / 1000.0
+                                   * (logScoreChange() - mainThread->previousScoreChange),
+                             0.7, 1.8);
+
             // If the bestMove is stable over several iterations, reduce time accordingly
             timeReduction = std::clamp(
               interpolate(double(rootDepth - lastBestMoveDepth), 4.96, 18.79, 0.639, 1.712), 0.629,
@@ -606,7 +643,7 @@ bool Search::Worker::iterative_deepening() {
               interpolate(i64(nodesEffort), i64(75800), i64(104510), 0.969, 0.714), 0.693, 0.838);
 
             double totalTime = mainThread->tm.optimum() * fallingEval * reduction
-                             * bestMoveInstability * highBestMoveEffort;
+                             * bestMoveInstability * highBestMoveEffort * scoreChange;
 
             if (rootMoves.size() == 1)
                 // Cap used time to 0.5s for a better viewer experience
@@ -638,6 +675,13 @@ bool Search::Worker::iterative_deepening() {
         return false;
 
     mainThread->previousTimeReduction = timeReduction;
+
+    // The reference for the next searches of this game
+    if (limits.use_time_management() && rootDepth > 2)
+        mainThread->previousScoreChange =
+          mainThread->previousScoreChange < 0
+            ? logScoreChange()
+            : (3 * mainThread->previousScoreChange + logScoreChange()) / 4;
 
     // If the skill level is enabled, swap the best PV line with the sub-optimal one
     if (skill.enabled())
