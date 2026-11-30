@@ -23,10 +23,17 @@
 #include <cmath>
 
 #include "search.h"
+#include "tune.h"
 #include "types.h"
 #include "ucioption.h"
 
 namespace Stockfish {
+
+// Increase of the time when ahead of the opponent on the clock, in per mille of
+// the time advantage: 0 leaves the time unchanged when ahead, as master does.
+int AheadWeight = 900;
+
+TUNE(SetRange(0, 4000), AheadWeight);
 
 TimePoint TimeManagement::optimum() const { return optimumTime; }
 TimePoint TimeManagement::maximum() const { return maximumTime; }
@@ -141,7 +148,8 @@ void TimeManagement::init(Search::LimitsType& limits,
         maxScale = 1.3 + 0.11 * mtg;
     }
 
-    // Decrease time usage if behind in time.
+    // Decrease time usage if behind in time, and increase it if ahead: a lead in
+    // time is only worth something if it is used.
     // This is skipped in two cases:
     // - if the nodestime option is used we can't calculate the opponent nodes budget in a deterministic way.
     // - if we use a cyclic time management (like 40/10) calculating time advantage for the last move (movestogo = 1)
@@ -152,7 +160,8 @@ void TimeManagement::init(Search::LimitsType& limits,
     {
         double timeAdvantage =
           (limits.time[us] - limits.time[~us]) / (1.0 + limits.time[us] + limits.time[~us]);
-        optScale *= 1 + 0.9 * std::min(timeAdvantage, 0.0);
+        optScale *= 1 + 0.9 * std::min(timeAdvantage, 0.0)
+                  + AheadWeight / 1000.0 * std::max(timeAdvantage, 0.0);
     }
 
     // Limit the maximum possible time for this move
