@@ -46,6 +46,7 @@
 #include "thread.h"
 #include "timeman.h"
 #include "tt.h"
+#include "tune.h"
 #include "types.h"
 #include "uci.h"
 #include "ucioption.h"
@@ -195,6 +196,16 @@ void Search::Worker::ensure_network_replicated() {
     // Access once to force lazy initialization, avoiding initialization during search
     (void) (network[numaAccessToken]);
 }
+
+// Change of the time by how much more often the search changed its mind about the
+// best line just below the root than in the previous searches of the same game:
+// the fraction of the visits of nodes on the principal line at plies 1 to 3 in
+// which a later move became the best. Compared with the average over the previous
+// searches so that it does not depend on the game. In per mille of the time per
+// unit of that fraction: 0 means no change from master.
+int SurpriseWeight = 2000;
+
+TUNE(SetRange(0, 4000), SurpriseWeight);
 
 void Search::Worker::start_searching() {
 
@@ -584,6 +595,22 @@ bool Search::Worker::iterative_deepening() {
               / 100.0;
             fallingEval = std::clamp(fallingEval, 0.576, 1.728);
 
+            // How often the search changed its mind about the best line just below
+            // the root so far: the fraction of the visits of nodes on the principal
+            // line at plies 1 to 3 in which a later move became the best. The best
+            // move itself is not counted, it has its own term below.
+            double surprise = double(pvChanges) / std::max(u64(1), pvVisits);
+
+            // More time if that happened more often than in the previous searches
+            double searchSurprise = 1.0;
+
+            if (mainThread->previousSurprise >= 0)
+                searchSurprise =
+                  std::clamp(1.0
+                               + SurpriseWeight / 1000.0
+                                   * (std::min(surprise, 1.0) - mainThread->previousSurprise),
+                             0.8, 1.6);
+
             // If the bestMove is stable over several iterations, reduce time accordingly
             timeReduction = std::clamp(
               interpolate(double(rootDepth - lastBestMoveDepth), 4.96, 18.79, 0.639, 1.712), 0.629,
@@ -606,7 +633,7 @@ bool Search::Worker::iterative_deepening() {
               interpolate(i64(nodesEffort), i64(75800), i64(104510), 0.969, 0.714), 0.693, 0.838);
 
             double totalTime = mainThread->tm.optimum() * fallingEval * reduction
-                             * bestMoveInstability * highBestMoveEffort;
+                             * bestMoveInstability * highBestMoveEffort * searchSurprise;
 
             if (rootMoves.size() == 1)
                 // Cap used time to 0.5s for a better viewer experience
@@ -638,6 +665,17 @@ bool Search::Worker::iterative_deepening() {
         return false;
 
     mainThread->previousTimeReduction = timeReduction;
+
+    // The reference for the next searches of this game
+    if (limits.use_time_management() && pvVisits)
+    {
+        double rate = double(pvChanges) / double(pvVisits);
+
+        mainThread->previousSurprise =
+          mainThread->previousSurprise < 0
+            ? rate
+            : mainThread->previousSurprise + (rate - mainThread->previousSurprise) / 4;
+    }
 
     // If the skill level is enabled, swap the best PV line with the sub-optimal one
     if (skill.enabled())
@@ -1132,6 +1170,8 @@ moves_loop:  // When in check, search starts here
       (ss - 4)->continuationHistory, (ss - 5)->continuationHistory, (ss - 6)->continuationHistory};
 
 
+    pvVisits += PvNode && ss->ply <= 3;
+
     MovePicker mp(pos, ttData.move, depth, &mainHistory, &lowPlyHistory, &captureHistory, contHist,
                   &sharedHistory, ss->ply);
 
@@ -1441,6 +1481,8 @@ moves_loop:  // When in check, search starts here
         // value <= alpha and try another move.
         if (PvNode && (moveCount == 1 || value > alpha))
         {
+            pvChanges += (moveCount > 1) & (ss->ply <= 3);
+
             (ss + 1)->pv = &pv;
             (ss + 1)->pv->clear();
 
