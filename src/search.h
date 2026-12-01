@@ -306,6 +306,9 @@ class SearchManager {
     Value                bestPreviousAverageScore;
     bool                 stopOnPonderhit;
 
+    // Line changes per node visit on the principal line of the previous searches, see search.cpp
+    double previousSurprise = -1;
+
     const UpdateContext& updates;
 };
 
@@ -371,6 +374,9 @@ class Worker {
     Value evaluate(const Position&);
 
     LimitsType limits;
+
+    // Of this thread's search, for the time management of the main thread
+    u64 pvVisits = 0, pvChanges = 0;
 
     usize              pvIdx, pvLast;
     RelaxedAtomic<u64> nodes, tbHits, bestMoveChanges;
