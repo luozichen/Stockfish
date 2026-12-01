@@ -46,6 +46,7 @@
 #include "thread.h"
 #include "timeman.h"
 #include "tt.h"
+#include "tune.h"
 #include "types.h"
 #include "uci.h"
 #include "ucioption.h"
@@ -195,6 +196,18 @@ void Search::Worker::ensure_network_replicated() {
     // Access once to force lazy initialization, avoiding initialization during search
     (void) (network[numaAccessToken]);
 }
+
+// Change of the time by the evaluation. A position that is balanced between win
+// and draw, or between draw and loss, needs the most care: take all the more
+// time the closer the evaluation is to 1.00, by CareWeight per mille, falling
+// off to nothing at 0.00 and 2.00. A position that is decided needs little:
+// from 2.00 on the time decreases linearly until it is DecidedKeep per mille of
+// the time of master from 4.00 on. A weight of 0 and 1000 change nothing.
+int CareWeight  = 300;
+int DecidedKeep = 550;
+
+TUNE(SetRange(0, 600), CareWeight);
+TUNE(SetRange(200, 1000), DecidedKeep);
 
 void Search::Worker::start_searching() {
 
@@ -605,8 +618,16 @@ bool Search::Worker::iterative_deepening() {
             double highBestMoveEffort = std::clamp(
               interpolate(i64(nodesEffort), i64(75800), i64(104510), 0.969, 0.714), 0.693, 0.838);
 
+            // More time while the game hangs in the balance, less once it is decided.
+            // Mate scores count as decided.
+            int scoreAbs = std::min(std::abs(int(rootMoves[0].score)), 400);
+
+            double evalLevel =
+              1.0 + CareWeight / 1000.0 * std::max(0.0, 1.0 - std::abs(scoreAbs - 100) / 100.0)
+              - (1.0 - DecidedKeep / 1000.0) * std::max(0, scoreAbs - 200) / 200.0;
+
             double totalTime = mainThread->tm.optimum() * fallingEval * reduction
-                             * bestMoveInstability * highBestMoveEffort;
+                             * bestMoveInstability * highBestMoveEffort * evalLevel;
 
             if (rootMoves.size() == 1)
                 // Cap used time to 0.5s for a better viewer experience
